@@ -1,0 +1,36 @@
+# MyGO Manga Descrambler 配置示例
+# 复制为同目录下的 config.toml 后按需修改（config.toml 已被 .gitignore 忽略，不会提交）：
+#   cp config.example.toml config.toml
+# 每一项都有内置默认值，删掉某一项或整个文件，程序都会按默认值运行。
+# 相对路径以运行目录为准（启动脚本会先切换到项目根目录）。
+
+[browser]
+# Playwright 的浏览器通道：
+#   msedge    Microsoft Edge（默认）
+#   chrome    Google Chrome
+#   chromium  Playwright 自带的 Chromium，需先执行 uv run playwright install chromium
+channel = "msedge"
+viewport_width = 1280
+viewport_height = 900
+locale = "zh-CN"
+launch_args = ["--disable-blink-features=AutomationControlled"]
+# 是否启用浏览器沙箱：保持 true 更安全，浏览器也不会提示 "--no-sandbox" 风险；
+# 仅在沙箱无法启动的环境（容器、root 用户等）下改为 false
+sandbox = true
+# 需要你手动操作浏览器时（登录、选页）首先打开的页面
+start_url = "https://comic-growl.com/"
+# 打开漫画页面时最多等待多少秒
+page_timeout = 30
+
+[download]
+# 单张图片下载：最多尝试次数、重试间隔（秒，逐次递增）、单次请求超时（秒）
+retries = 3
+retry_delay = 0.4
+timeout = 20
+
+[paths]
+# 浏览器数据目录、Cookie 快照、临时目录
+# 注意：.gitignore 按默认名忽略前两项，改名后需要同步修改 .gitignore
+profile_dir = ".edge-profile"
+cookies_file = "cookies.json"
+origin_dir = "origin"
