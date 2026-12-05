@@ -3,16 +3,16 @@ import re
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import BrowserContext, Page, Response, sync_playwright
 
-DEFAULT_PROFILE_DIR = ".edge-profile"
-DEFAULT_COOKIES_FILE = "cookies.json"
-DEFAULT_SERIES_URL = "https://comic-growl.com/series/762be67a2ce92"
+from config import get_config
 
 MASTER_IMG_PATTERN = re.compile(r"master-\d+-(\d+)\.(?:jpg|jpeg|png|webp)", re.IGNORECASE)
 IMAGE_URL_KEYS = ("imageUrl", "image_url", "imgUrl", "img_url", "url", "src")
+
+SITE_HOST = "comic-growl.com"
 
 
 class MangaFetchError(RuntimeError):
@@ -89,19 +89,22 @@ def merge_contents_info(existing: dict[str, Any] | None, incoming: dict[str, Any
 
 class EdgeSession:
     """
-    Context manager that launches Microsoft Edge directly via Playwright with a
+    Context manager that launches a browser directly via Playwright with a
     persistent user profile directory and optional cookies.json export/import.
+    The browser and its launch options come from `[browser]` in config.toml.
     No manual `--remote-debugging-port` setup required.
     """
 
     def __init__(
         self,
-        profile_dir: str = DEFAULT_PROFILE_DIR,
-        cookies_file: str = DEFAULT_COOKIES_FILE,
+        profile_dir: str | None = None,
+        cookies_file: str | None = None,
         headless: bool = False,
     ) -> None:
-        self.profile_dir = Path(profile_dir).resolve()
-        self.cookies_file = Path(cookies_file).resolve()
+        cfg = get_config()
+        self.browser_config = cfg.browser
+        self.profile_dir = Path(profile_dir or cfg.paths.profile_dir).resolve()
+        self.cookies_file = Path(cookies_file or cfg.paths.cookies_file).resolve()
         self.headless = headless
         self._pw = None
         self.context: BrowserContext | None = None
@@ -112,17 +115,23 @@ class EdgeSession:
         try:
             self.context = self._pw.chromium.launch_persistent_context(
                 user_data_dir=str(self.profile_dir),
-                channel="msedge",
+                channel=self.browser_config.channel,
                 headless=self.headless,
-                viewport={"width": 1280, "height": 900},
-                locale="ja-JP",
-                args=["--disable-blink-features=AutomationControlled"],
+                viewport={
+                    "width": self.browser_config.viewport_width,
+                    "height": self.browser_config.viewport_height,
+                },
+                locale=self.browser_config.locale,
+                args=list(self.browser_config.launch_args),
+                chromium_sandbox=self.browser_config.sandbox,
             )
         except Exception as exc:
             self._pw.stop()
             raise RuntimeError(
-                f"启动 Microsoft Edge 失败：{exc}\n"
-                "请确认已安装 Microsoft Edge，且没有其他脚本正在占用同一个 .edge-profile 目录。"
+                f"启动浏览器失败（channel={self.browser_config.channel}）：{exc}\n"
+                "请确认已安装该通道对应的浏览器，且没有其他程序正在占用同一个 profile 目录"
+                f"（{self.profile_dir}）。\n"
+                "如果在容器或 root 用户下运行，可在 config.toml 中把 sandbox 改为 false 再试。"
             ) from exc
 
         # If cookies.json exists, merge it into the browser context
@@ -170,18 +179,59 @@ class EdgeSession:
 
 
 def login_and_save_cookies(
-    start_url: str = DEFAULT_SERIES_URL,
-    profile_dir: str = DEFAULT_PROFILE_DIR,
-    cookies_file: str = DEFAULT_COOKIES_FILE,
+    start_url: str | None = None,
+    profile_dir: str | None = None,
+    cookies_file: str | None = None,
 ) -> None:
-    """Open Edge visibly so the user can sign in to Comic Growl, then persist cookies."""
-    print("🌐 正在启动 Microsoft Edge，请在打开的浏览器窗口中登录 Comic Growl 账号...")
+    """Open the browser visibly so the user can sign in to Comic Growl, then persist cookies."""
+    start_url = start_url or get_config().browser.start_url
+    print("🌐 正在启动浏览器，请在打开的浏览器窗口中登录 Comic Growl 账号...")
     with EdgeSession(profile_dir=profile_dir, cookies_file=cookies_file, headless=False) as session:
         page = session.get_page()
         page.goto(start_url, wait_until="domcontentloaded", timeout=30_000)
         input("\n✅ 登录完成后，请回到终端按【回车键】保存 Cookie 并关闭浏览器...")
         count = session.save_cookies()
-        print(f"💾 已保存 {count} 条 Cookie 到 {cookies_file}（同时已持久化至 {profile_dir}）")
+        print(f"💾 已保存 {count} 条 Cookie 到 {session.cookies_file}（同时已持久化至 {session.profile_dir}）")
+
+
+def classify_page_url(url: str) -> str | None:
+    """Return "series" or "episode" for a Comic Growl manga page URL, or None for anything else."""
+    parts = urlsplit(url)
+    host = parts.netloc.partition(":")[0].lower()
+    if host != SITE_HOST and not host.endswith(f".{SITE_HOST}"):
+        return None
+    if "/series/" in parts.path:
+        return "series"
+    if "/episodes/" in parts.path:
+        return "episode"
+    return None
+
+
+def find_target_page(context: BrowserContext | None) -> Page | None:
+    """Find the tab the user left open on a Comic Growl manga page, preferring the visible one."""
+    if not context:
+        return None
+
+    # While the terminal waits for the user, Playwright's event loop is not running, so the cached
+    # list of tabs and their URLs can be stale. One round trip that needs no page brings them up to date.
+    try:
+        context.cookies()
+    except Exception:
+        pass
+
+    matches = []
+    for candidate in context.pages:
+        kind = classify_page_url(candidate.url)
+        if kind is not None:
+            matches.append(candidate)
+
+    for candidate in matches:
+        try:
+            if candidate.evaluate("document.visibilityState") == "visible":
+                return candidate
+        except Exception:
+            pass
+    return matches[-1] if matches else None
 
 
 def fetch_series_episodes(page: Page, series_url: str, timeout_sec: float = 30.0) -> dict[str, Any]:
@@ -279,15 +329,14 @@ def _download_with_retry(
     page: Page,
     img_url: str,
     referer: str,
-    retries: int = 3,
-    delay: float = 0.4,
 ) -> bytes | None:
-    for attempt in range(1, retries + 1):
+    download = get_config().download
+    for attempt in range(1, download.retries + 1):
         try:
             resp = page.request.get(
                 img_url,
                 headers={"Referer": referer},
-                timeout=20_000,
+                timeout=int(download.timeout * 1000),
             )
             if resp.ok:
                 data = resp.body()
@@ -296,8 +345,8 @@ def _download_with_retry(
             print(f"  ⚠️ 第 {attempt} 次下载失败 (HTTP {resp.status})")
         except Exception as exc:
             print(f"  ⚠️ 第 {attempt} 次下载异常: {exc}")
-        if attempt < retries:
-            time.sleep(delay * attempt)
+        if attempt < download.retries:
+            time.sleep(download.retry_delay * attempt)
     return None
 
 
@@ -347,7 +396,7 @@ def count_restored_pages(target_dir: str | Path) -> int:
 def fetch_episode_with_page(
     page: Page,
     episode_url: str,
-    output_dir: str = "origin",
+    output_dir: str | None = None,
     timeout_sec: float = 30.0,
     existing_dir: str | Path | None = None,
     skip_if_complete: bool = True,
@@ -359,6 +408,8 @@ def fetch_episode_with_page(
     If `skip_if_complete` is True and the destination directory already has the
     exact same number of restored `page-*.png` files as `total_pages`, skip downloading.
     """
+    if output_dir is None:
+        output_dir = get_config().paths.origin_dir
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 

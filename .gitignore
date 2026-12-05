@@ -8,3 +8,4 @@ __pycache__/
 .edge-profile/
 .venv/
 cookies.json
+config.toml
